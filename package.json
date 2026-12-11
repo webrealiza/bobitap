@@ -1,0 +1,11 @@
+{
+  "name": "bobitap-agent",
+  "version": "1.2.0",
+  "description": "Sigue tu impresora 3D desde un servidor y resta el filamento de tus bobinas.",
+  "type": "module",
+  "bin": { "bobitap-agent": "bobitap-agent.mjs" },
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node bobitap-agent.mjs arrancar"
+  }
+}
