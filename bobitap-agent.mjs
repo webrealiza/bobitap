@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '1.2.0';
+export const VERSION = '1.3.0';
 const DEFAULT_SERVER = 'https://bobitap.capotisapps.com';
 const EVERY_MS = 5000;
 export const KINDS = { octoprint: 'OctoPrint', moonraker: 'Klipper', prusalink: 'Prusa' };
@@ -410,7 +410,6 @@ footer a{color:inherit}
 
 <footer>Bobitap, de <a href="https://bobitap.capotis.com">Capotis</a>. Programado junto con Claude.<br><span id="version"></span></footer>
 </main><script>
-const key = new URLSearchParams(location.search).get('key');
 const $ = id => document.getElementById(id);
 const editing = { account: false, printer: false };
 const sending = {};
@@ -531,7 +530,7 @@ function render(s) {
 
 async function refresh() {
   try {
-    const r = await fetch('/status?key=' + key, { cache: 'no-store' });
+    const r = await fetch('/status', { cache: 'no-store' });
     if (!r.ok) throw new Error();
     render(await r.json());
   } catch {
@@ -549,7 +548,7 @@ for (const form of [$('pair'), $('connect')]) {
     busy(form, true, name === 'pair' ? 'Vinculando…' : 'Conectando…');
     note(name, { state: 'working', message: name === 'pair' ? 'Comprobando el código…' : 'Hablando con la impresora…' });
     try {
-      const r = await fetch('/' + name + '?key=' + key, { method: 'POST', body });
+      const r = await fetch('/' + name, { method: 'POST', body, headers: { 'X-Bobitap': '1' } });
       if (!r.ok) throw new Error();
       form.dataset.waiting = '1';
     } catch {
@@ -592,8 +591,28 @@ function pageStatus(state) {
   };
 }
 
+// Redes de casa: la propia máquina, la de la oficina o casa, y Tailscale. Desde internet no se abre.
+const PRIVATE = /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1$|f[cd][0-9a-f]{2}:|fe80:)/i;
+export const isHomeNetwork = ip => PRIVATE.test(String(ip || '').replace(/^::ffff:/i, ''));
+// Solo direcciones IP o nombres de red local: un nombre de internet apuntando a tu casa no vale.
+const HOST_OK = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:]+\]|localhost|[a-z0-9-]+(\.local|\.lan|\.home|\.ts\.net)?)(:\d+)?$/i;
+const hashOf = value => crypto.createHash('sha256').update(value).digest('hex');
+const CLOSED = `<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bobitap</title><body style="font:17px/1.6 system-ui;max-width:30rem;margin:12vh auto;padding:0 20px">
+<h1>Esta página ya está abierta en otro navegador</h1>
+<p>Por seguridad, solo la maneja el primer navegador que la abrió. Si eres tú y quieres cambiar de navegador, en el servidor escribe:</p>
+<pre style="background:#eee;padding:12px;border-radius:8px;overflow:auto">node bobitap-agent.mjs acceso</pre>
+<p>y vuelve a abrir esta dirección.</p></body>`;
+
+/**
+ * La página de configuración. No hay clave que copiar: el primer navegador de tu red
+ * que la abre se queda con ella (se le da una cookie propia) y los demás ven un aviso.
+ * Para cambiar de navegador: `bobitap-agent acceso` en el servidor.
+ */
 export function servePage(port, host, state) {
   state.tasks = {};
+  const accessFile = state.accessFile;
+  const readHash = () => { try { return JSON.parse(fs.readFileSync(accessFile, 'utf8')).hash || null; } catch { return null; } };
 
   // Se hace en segundo plano para que la página pueda enseñar cómo va.
   function run(name, working, work, done) {
@@ -612,21 +631,37 @@ export function servePage(port, host, state) {
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
-    const given = Buffer.from(url.searchParams.get('key') || '');
-    const key = Buffer.from(state.config.pageKey);
-    const send = (status, body, type = 'text/html; charset=utf-8') => {
+    const send = (status, body, type = 'text/html; charset=utf-8', extra = {}) => {
       res.writeHead(status, {
         'Content-Type': type, 'Cache-Control': 'no-store',
-        'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', ...extra,
       });
       res.end(body);
     };
-    // Sin la clave que sale en la terminal no se ve ni se cambia nada.
-    if (given.length !== key.length || !crypto.timingSafeEqual(given, key)) return send(403, 'Falta la clave.');
+    if (!HOST_OK.test(req.headers.host || '')) return send(400, 'Dirección no válida.');
+    const cookie = /(?:^|;\s*)bobitap_agente=([\w-]{20,64})/.exec(req.headers.cookie || '')?.[1];
+    const stored = readHash();
+    const mine = cookie && stored && crypto.timingSafeEqual(Buffer.from(hashOf(cookie)), Buffer.from(stored));
+    if (!mine) {
+      // Solo se estrena desde la red de casa y sin pasar por un proxy o túnel.
+      const proxied = req.headers['x-forwarded-for'] || req.headers['cf-connecting-ip'];
+      if (!stored && req.method === 'GET' && url.pathname === '/' && !proxied && isHomeNetwork(req.socket.remoteAddress)) {
+        const claim = crypto.randomBytes(24).toString('base64url');
+        fs.mkdirSync(path.dirname(accessFile), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(accessFile, JSON.stringify({ hash: hashOf(claim), at: Date.now() }), { mode: 0o600 });
+        return send(302, '', 'text/plain', {
+          Location: '/',
+          'Set-Cookie': `bobitap_agente=${claim}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`,
+        });
+      }
+      return send(403, CLOSED);
+    }
     if (req.method === 'GET') {
       if (url.pathname === '/status') return send(200, JSON.stringify(pageStatus(state)), 'application/json');
       return send(200, PAGE);
     }
+    // Con la cookie SameSite ya no la usa otra web; esta cabecera lo refuerza.
+    if (req.headers['x-bobitap'] !== '1') return send(403, 'Solicitud no permitida.');
     let raw = '';
     for await (const chunk of req) {
       raw += chunk;
@@ -645,8 +680,26 @@ export function servePage(port, host, state) {
     }
     send(202, '{}', 'application/json');
   });
+  // Un puerto ocupado se explica; no se vuelca un montón de líneas de error.
+  server.on('error', e => {
+    console.error(e.code === 'EADDRINUSE'
+      ? `El puerto ${port} ya está en uso. ¿Ya hay un agente en marcha? Cierra el otro o usa BOBITAP_PORT=otro-número.`
+      : `No se pudo abrir la página: ${e.message}`);
+    process.exit(1);
+  });
   server.listen(port, host);
   return server;
+}
+
+/** Direcciones de este equipo en la red, para decirle al usuario qué abrir. */
+export function lanAddresses() {
+  // Sin las redes internas de Docker, de máquinas virtuales y de túneles: solo las que sirven para entrar desde fuera.
+  const SKIP = /^(lo|docker|br-|veth|virbr|vmnet|vboxnet|utun|awdl|llw|bridge|cni|flannel|cali)/i;
+  return Object.entries(os.networkInterfaces())
+    .filter(([name]) => !SKIP.test(name))
+    .flatMap(([, list]) => list || [])
+    .filter(i => i.family === 'IPv4' && !i.internal && isHomeNetwork(i.address))
+    .map(i => i.address);
 }
 
 // ---------------------------------------------------------------- terminal
@@ -657,6 +710,7 @@ const HELP = `Bobitap, agente para servidor
   bobitap-agent impresora octoprint 127.0.0.1:5000 conecta la impresora (octoprint, moonraker o prusalink)
   bobitap-agent arrancar                           se queda siguiendo las impresiones
 
+  bobitap-agent acceso                             deja que otro navegador abra la página de configuración
   bobitap-agent version                            dice la versión y si hay una nueva
 
 Página de estado y configuración: puerto 47615 (variable BOBITAP_PORT).
@@ -665,7 +719,7 @@ Página de estado y configuración: puerto 47615 (variable BOBITAP_PORT).
 function load(home) {
   const file = path.join(home, 'config.json');
   const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-  config.pageKey ||= crypto.randomBytes(12).toString('base64url');
+  delete config.pageKey; // ya no hay una clave fija: la página se abre sin clave
   config.server ||= process.env.BOBITAP_SERVER || DEFAULT_SERVER;
   const save = () => {
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -677,6 +731,10 @@ function load(home) {
 }
 
 async function main([command, ...args]) {
+  if (Number(process.versions.node.split('.')[0]) < 18) {
+    console.error(`Hace falta Node 18 o posterior (tienes ${process.versions.node}). Instálalo desde https://nodejs.org`);
+    process.exit(1);
+  }
   const home = process.env.BOBITAP_HOME || path.join(os.homedir(), '.bobitap-agent');
   const { config, save } = load(home);
 
@@ -695,7 +753,12 @@ async function main([command, ...args]) {
     config.printer = printer;
   }
 
-  if (command === 'version') {
+  const accessFile = path.join(home, 'acceso.json');
+
+  if (command === 'acceso') {
+    fs.rmSync(accessFile, { force: true });
+    console.log('Listo. El próximo navegador que abra la página será el que la maneje.');
+  } else if (command === 'version') {
     const update = await newerAgent(config.server);
     console.log(`Bobitap agente ${VERSION}` + (update ? `. Hay una nueva: ${update.version} (${update.url})` : ', al día.'));
   } else if (command === 'vincular') {
@@ -708,7 +771,7 @@ async function main([command, ...args]) {
     console.log('Impresora conectada.');
   } else if (command === 'arrancar') {
     save();
-    const state = { config, save, setPrinter, agent: null };
+    const state = { config, save, setPrinter, agent: null, accessFile };
     let timer;
     state.restart = () => {
       clearTimeout(timer);
@@ -722,8 +785,15 @@ async function main([command, ...args]) {
     };
     const port = Number(process.env.BOBITAP_PORT || 47615);
     const host = process.env.BOBITAP_HOST || '0.0.0.0';
-    servePage(port, host, state);
-    console.log(`Página: http://ESTE-SERVIDOR:${port}/?key=${config.pageKey}`);
+    // Errores sueltos de red no deben tirar el agente ni llenar la terminal.
+    process.on('unhandledRejection', e => console.error('Aviso: ' + (e?.message || e)));
+    const page = servePage(port, host, state);
+    page.once('listening', () => {
+      const ips = lanAddresses();
+      console.log('Abre esto en el navegador de tu móvil u ordenador (misma red):');
+      for (const ip of ips.length ? ips : ['ESTE-SERVIDOR']) console.log(`  http://${ip}:${port}`);
+      if (fs.existsSync(accessFile)) console.log('(Ya la abriste antes. Si cambias de navegador: node bobitap-agent.mjs acceso)');
+    });
     // Mira cada pocas horas si ha salido una versión nueva. No se actualiza solo.
     const checkVersion = async () => {
       const update = await newerAgent(config.server);
