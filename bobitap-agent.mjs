@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '1.3.0';
+export const VERSION = '1.4.0';
 const DEFAULT_SERVER = 'https://bobitap.capotisapps.com';
 const EVERY_MS = 5000;
 export const KINDS = { octoprint: 'OctoPrint', moonraker: 'Klipper', prusalink: 'Prusa' };
@@ -118,6 +118,38 @@ async function prusalink({ address, apiKey }) {
 }
 
 const DRIVERS = { octoprint, moonraker, prusalink };
+
+// ---------------------------------------------------------------- cámara
+
+const MAX_PHOTO = 400_000;
+
+/** Una foto de la cámara de la impresora, o null si no hay o no responde. Solo lee. */
+export async function takePhoto(printer) {
+  const base = printer.address;
+  const same = url => { // las cámaras suelen anunciarse como «localhost»: se usa la dirección que sí alcanzamos
+    try { const u = new URL(url, base); return base + u.pathname + u.search; } catch { return null; }
+  };
+  const candidates = ['/webcam/?action=snapshot'];
+  try {
+    if (printer.kind === 'moonraker') {
+      const list = await json(await request(base + '/server/webcams/list', { key: printer.apiKey }));
+      for (const cam of list.result?.webcams ?? []) if (cam.snapshot_url) candidates.unshift(same(cam.snapshot_url));
+    } else if (printer.kind === 'octoprint') {
+      const settings = await json(await request(base + '/api/settings', { key: printer.apiKey }));
+      if (settings.webcam?.snapshotUrl) candidates.unshift(same(settings.webcam.snapshotUrl));
+    }
+  } catch { /* se prueba la ruta habitual */ }
+  for (const candidate of candidates.filter(Boolean)) {
+    try {
+      const url = candidate.startsWith('http') ? candidate : base + candidate;
+      const r = await request(url, { key: printer.apiKey });
+      if (!r.ok || !/^image\/jpeg/i.test(r.headers.get('content-type') || '')) continue;
+      const bytes = Buffer.from(await r.arrayBuffer());
+      if (bytes.length > 1000 && bytes.length <= MAX_PHOTO) return bytes;
+    } catch { /* siguiente */ }
+  }
+  return null;
+}
 export const readPrinter = printer => DRIVERS[printer.kind](printer);
 
 export function normalizeAddress(text) {
@@ -147,6 +179,9 @@ export async function askOctoPrint(address, log = console.log) {
 
 export function createAgent(config, save, log = console.log) {
   let last = { state: 'Arrancando', error: null, job: null };
+  let unlinked = false;
+  let photoAt = 0;
+  let photoFor = '';
 
   async function bobitap(method, route, body) {
     const r = await fetch((config.server || DEFAULT_SERVER) + route, {
@@ -161,6 +196,32 @@ export function createAgent(config, save, log = console.log) {
   }
 
   const tools = job => Object.keys(job.filamentMm).sort((a, b) => a - b);
+
+  /** Sube una foto cada minuto mientras imprime y otra al terminar. Sin cámara o con BOBITAP_FOTO=0, no hace nada. */
+  async function photo(status) {
+    if (config.photo === false || process.env.BOBITAP_FOTO === '0' || !status.jobId) return;
+    const ending = !status.printing && photoFor !== status.jobId + ':fin';
+    if (!ending && !(status.printing && Date.now() - photoAt > 60_000)) return;
+    photoAt = Date.now();
+    const bytes = await takePhoto(config.printer);
+    if (!bytes) return;
+    const r = await fetch((config.server || DEFAULT_SERVER) + '/v1/print-status/photo', {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer ' + config.token, 'Content-Type': 'image/jpeg', 'X-Job': status.jobId },
+      body: bytes,
+      signal: AbortSignal.timeout(15000),
+    }).catch(() => null);
+    if (r?.ok && ending) photoFor = status.jobId + ':fin';
+  }
+
+  /** La cuenta ya no existe o quitó este servidor: se olvida de ella y espera a que lo vinculen de nuevo. */
+  function unlink() {
+    unlinked = true;
+    delete config.token;
+    delete config.job;
+    last = { state: 'Sin vincular', error: null, job: null };
+    log('Este servidor ya no está vinculado a ninguna cuenta (se borró la cuenta o se quitó el acceso). Vuélvelo a vincular desde la página.');
+  }
 
   /** Si otro (la app del ordenador) ya seguía esta impresión, continúa la suya para no restar dos veces. */
   async function adopt(now) {
@@ -263,17 +324,20 @@ export function createAgent(config, save, log = console.log) {
       }
       const status = statusOf(now, job, spools);
       await bobitap('PUT', '/v1/print-status', status);
+      await photo(status).catch(() => {});
       // Nombre y color de cada bobina, para enseñarlos en la página.
       const names = Object.fromEntries(spools.map(x => [x.id, { name: x.name || `${x.material} ${x.colorName}`, color: x.color }]));
       last = { state: now.state, error: null, job: status, spools: names };
     } catch (e) {
+      // 401 de Bobitap: la cuenta ya no existe o este servidor dejó de estar vinculado.
+      if (e.status === 401 && config.token) return unlink(), save();
       if (last.error !== e.message) log('Aviso: ' + e.message);
       last = { ...last, error: e.message };
     }
     save();
   }
 
-  return { tick, get last() { return last; } };
+  return { tick, get last() { return last; }, get unlinked() { return unlinked; } };
 }
 
 /** ¿Hay un agente más nuevo? Devuelve sus datos, o null si este está al día o no se sabe. */
@@ -779,7 +843,7 @@ async function main([command, ...args]) {
       const agent = state.agent = createAgent(config, save);
       const loop = async () => {
         await agent.tick();
-        if (state.agent === agent) timer = setTimeout(loop, EVERY_MS);
+        if (state.agent === agent && !agent.unlinked) timer = setTimeout(loop, EVERY_MS);
       };
       loop();
     };
