@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '1.4.0';
+export const VERSION = '1.4.1';
 const DEFAULT_SERVER = 'https://bobitap.capotisapps.com';
 const EVERY_MS = 5000;
 export const KINDS = { octoprint: 'OctoPrint', moonraker: 'Klipper', prusalink: 'Prusa' };
@@ -263,6 +263,12 @@ export function createAgent(config, save, log = console.log) {
 
   /** Reparte las bobinas cargadas en el orden en que se cargaron; si no cuadra, no adivina. */
   function assign(job, spools) {
+    // Una bobina borrada deja libre su cabezal: si no, la que se cargue después no restaría.
+    for (const [tool, id] of Object.entries(job.spoolByTool)) {
+      if (spools.some(s => s.id === id)) continue;
+      delete job.spoolByTool[tool];
+      delete job.sent[id];
+    }
     const free = tools(job).filter(t => !job.spoolByTool[t]);
     const used = Object.values(job.spoolByTool);
     const loaded = spools.filter(s => s.loaded && !used.includes(s.id)).sort((a, b) => a.loadedAt - b.loadedAt);
