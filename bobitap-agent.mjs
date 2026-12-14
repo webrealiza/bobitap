@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '1.4.1';
+export const VERSION = '1.4.2';
 const DEFAULT_SERVER = 'https://bobitap.capotisapps.com';
 const EVERY_MS = 5000;
 export const KINDS = { octoprint: 'OctoPrint', moonraker: 'Klipper', prusalink: 'Prusa' };
@@ -29,11 +29,11 @@ export function gramsFor(mm, material = 'PLA') {
 
 // ---------------------------------------------------------------- impresoras
 
-async function request(url, { key, method = 'GET', body } = {}) {
+async function request(url, { key, method = 'GET', body, range } = {}) {
   try {
     return await fetch(url, {
       method,
-      headers: { ...(key && { 'X-Api-Key': key }), ...(body && { 'Content-Type': 'application/json' }) },
+      headers: { ...(key && { 'X-Api-Key': key }), ...(range && { Range: range }), ...(body && { 'Content-Type': 'application/json' }) },
       body: body && JSON.stringify(body),
       signal: AbortSignal.timeout(10000),
     });
@@ -60,6 +60,38 @@ function octoFilament(f) {
   return result;
 }
 
+/** Los milímetros por cabezal que el laminador deja escritos en el propio archivo. */
+export function gcodeFilament(text) {
+  // PrusaSlicer y Orca: «; filament used [mm] = 5728.77, 120.5». Cura: «;Filament used: 1.23m, 0.4m».
+  const slicer = /^; filament used \[mm\] *= *([\d., ]+)$/m.exec(text);
+  const cura = !slicer && /^;Filament used: *([\d.]+m(?:, *[\d.]+m)*)/m.exec(text);
+  const values = slicer ? slicer[1].split(',').map(Number)
+    : cura ? cura[1].split(',').map(v => parseFloat(v) * 1000) : [];
+  return Object.fromEntries(values.map((mm, tool) => [tool, mm]).filter(([, mm]) => mm > 0));
+}
+
+// Cada archivo se descarga para leerlo una sola vez.
+const fromFile = new Map();
+
+/** OctoPrint no analiza un archivo mientras imprime: sin su dato, se lee del archivo. */
+async function octoFileFilament(address, apiKey, path, version) {
+  const id = `${address}/${path}@${version}`;
+  if (!fromFile.has(id)) {
+    // La cabecera (Cura) y el final (los demás); no hace falta el archivo entero.
+    const part = async range => {
+      const r = await request(`${address}/downloads/files/local/${path}`, { key: apiKey, range });
+      if (!r.ok) throw new Error(`La impresora respondió ${r.status}.`);
+      return r.text();
+    };
+    const head = await part('bytes=0-8191');
+    let found = gcodeFilament(head);
+    if (!Object.keys(found).length) found = gcodeFilament(await part('bytes=-400000'));
+    fromFile.clear();
+    fromFile.set(id, found);
+  }
+  return fromFile.get(id);
+}
+
 async function octoprint({ address, apiKey }) {
   const get = async p => json(await request(address + p, { key: apiKey }));
   const d = await get('/api/job');
@@ -69,6 +101,9 @@ async function octoprint({ address, apiKey }) {
     const encoded = file.path.split('/').map(encodeURIComponent).join('/');
     const info = await get(`/api/files/${file.origin || 'local'}/${encoded}`).catch(() => null);
     filamentMm = octoFilament(info?.gcodeAnalysis?.filament);
+    if (!Object.keys(filamentMm).length && (file.origin || 'local') === 'local') {
+      filamentMm = await octoFileFilament(address, apiKey, encoded, `${file.date}-${file.size}`).catch(() => ({}));
+    }
   }
   const state = d.state || '';
   const paused = state.startsWith('Paus');
