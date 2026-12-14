@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '1.4.2';
+export const VERSION = '1.4.3';
 const DEFAULT_SERVER = 'https://bobitap.capotisapps.com';
 const EVERY_MS = 5000;
 export const KINDS = { octoprint: 'OctoPrint', moonraker: 'Klipper', prusalink: 'Prusa' };
@@ -29,13 +29,13 @@ export function gramsFor(mm, material = 'PLA') {
 
 // ---------------------------------------------------------------- impresoras
 
-async function request(url, { key, method = 'GET', body, range } = {}) {
+async function request(url, { key, method = 'GET', body, timeout = 10000 } = {}) {
   try {
     return await fetch(url, {
       method,
-      headers: { ...(key && { 'X-Api-Key': key }), ...(range && { Range: range }), ...(body && { 'Content-Type': 'application/json' }) },
+      headers: { ...(key && { 'X-Api-Key': key }), ...(body && { 'Content-Type': 'application/json' }) },
       body: body && JSON.stringify(body),
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(timeout),
     });
   } catch {
     throw new Error('No se pudo conectar con la impresora. Revisa la dirección.');
@@ -62,32 +62,52 @@ function octoFilament(f) {
 
 /** Los milímetros por cabezal que el laminador deja escritos en el propio archivo. */
 export function gcodeFilament(text) {
-  // PrusaSlicer y Orca: «; filament used [mm] = 5728.77, 120.5». Cura: «;Filament used: 1.23m, 0.4m».
-  const slicer = /^; filament used \[mm\] *= *([\d., ]+)$/m.exec(text);
+  // PrusaSlicer y Orca: «; filament used [mm] = 5728.77, 120.5». Bambu Studio:
+  // «; total filament length [mm] : 7269.15». Cura: «;Filament used: 1.23m, 0.4m».
+  const slicer = /^; (?:filament used \[mm\] *=|total filament length \[mm\] *:) *([\d., ]+?)\s*$/m.exec(text);
   const cura = !slicer && /^;Filament used: *([\d.]+m(?:, *[\d.]+m)*)/m.exec(text);
-  const values = slicer ? slicer[1].split(',').map(Number)
+  // PrusaSlicer en binario (.bgcode) lo guarda sin comentario: «filament used [mm]=5728.77».
+  const binary = !slicer && !cura && /filament used \[mm\]=([\d., ]+)/.exec(text);
+  const values = slicer || binary ? (slicer || binary)[1].split(',').map(Number)
     : cura ? cura[1].split(',').map(v => parseFloat(v) * 1000) : [];
-  return Object.fromEntries(values.map((mm, tool) => [tool, mm]).filter(([, mm]) => mm > 0));
+  return byTool(values);
+}
+
+const byTool = values => Object.fromEntries(Object.entries(values).filter(([, mm]) => mm > 0));
+
+/** Sin nota del laminador, se suma lo que el archivo manda extruir. */
+export function extrudedFilament(text) {
+  const totals = [];
+  let absolute = true, tool = 0, e = 0;
+  for (const [line] of text.matchAll(/^(?:G[0-3]|G92|M8[23]|T\d)\b[^;\n]*/gm)) {
+    const command = line.split(/\s/, 1)[0];
+    if (command === 'M82' || command === 'M83') absolute = command === 'M82';
+    // Bambu usa T255 y T1000 para órdenes internas, no son cabezales.
+    else if (command[0] === 'T') { const n = Number(command.slice(1)); if (n < 16) tool = n; }
+    else {
+      const value = / E(-?\d*\.?\d+)/.exec(line);
+      if (!value) continue;
+      const v = Number(value[1]);
+      if (command !== 'G92') totals[tool] = (totals[tool] ?? 0) + (absolute ? v - e : v);
+      if (command === 'G92' || absolute) e = v;
+    }
+  }
+  return byTool(totals.map(mm => Math.round(mm * 100) / 100));
 }
 
 // Cada archivo se descarga para leerlo una sola vez.
 const fromFile = new Map();
 
-/** OctoPrint no analiza un archivo mientras imprime: sin su dato, se lee del archivo. */
-async function octoFileFilament(address, apiKey, path, version) {
-  const id = `${address}/${path}@${version}`;
+/** Si la impresora no dice cuánto gasta (OctoPrint no analiza mientras imprime), se lee del archivo. */
+async function fileFilament(url, apiKey, version) {
+  const id = `${url}@${version}`;
   if (!fromFile.has(id)) {
-    // La cabecera (Cura) y el final (los demás); no hace falta el archivo entero.
-    const part = async range => {
-      const r = await request(`${address}/downloads/files/local/${path}`, { key: apiKey, range });
-      if (!r.ok) throw new Error(`La impresora respondió ${r.status}.`);
-      return r.text();
-    };
-    const head = await part('bytes=0-8191');
-    let found = gcodeFilament(head);
-    if (!Object.keys(found).length) found = gcodeFilament(await part('bytes=-400000'));
+    const r = await request(url, { key: apiKey, timeout: 120000 });
+    if (!r.ok) throw new Error(`La impresora respondió ${r.status}.`);
+    const text = await r.text();
+    const noted = gcodeFilament(text);
     fromFile.clear();
-    fromFile.set(id, found);
+    fromFile.set(id, Object.keys(noted).length ? noted : extrudedFilament(text));
   }
   return fromFile.get(id);
 }
@@ -102,7 +122,7 @@ async function octoprint({ address, apiKey }) {
     const info = await get(`/api/files/${file.origin || 'local'}/${encoded}`).catch(() => null);
     filamentMm = octoFilament(info?.gcodeAnalysis?.filament);
     if (!Object.keys(filamentMm).length && (file.origin || 'local') === 'local') {
-      filamentMm = await octoFileFilament(address, apiKey, encoded, `${file.date}-${file.size}`).catch(() => ({}));
+      filamentMm = await fileFilament(`${address}/downloads/files/local/${encoded}`, apiKey, `${file.date}-${file.size}`).catch(() => ({}));
     }
   }
   const state = d.state || '';
@@ -123,14 +143,19 @@ async function moonraker({ address, apiKey }) {
   const stats = status.print_stats ?? {};
   const file = stats.filename || null;
   const meta = file ? await get('/server/files/metadata?filename=' + encodeURIComponent(file)).catch(() => ({})) : {};
-  const total = meta.filament_total || 0;
   const paused = stats.state === 'paused';
   const printing = paused || stats.state === 'printing';
+  let filamentMm = meta.filament_total > 0 ? { 0: meta.filament_total } : {};
+  if (!Object.keys(filamentMm).length && file) {
+    const url = `${address}/server/files/gcodes/${file.split('/').map(encodeURIComponent).join('/')}`;
+    filamentMm = await fileFilament(url, apiKey, `${meta.modified}-${meta.size}`).catch(() => ({}));
+  }
+  const total = Object.values(filamentMm).reduce((sum, mm) => sum + mm, 0);
   return {
     state: label(printing, paused), printing, paused, file,
     progress: stats.state === 'complete' ? 1
       : total > 0 ? clamp((stats.filament_used || 0) / total) : status.virtual_sdcard?.progress ?? null,
-    filamentMm: total > 0 ? { 0: total } : {},
+    filamentMm,
     secondsLeft: meta.estimated_time ? Math.max(0, Math.round(meta.estimated_time - (stats.print_duration || 0))) : null,
   };
 }
@@ -145,10 +170,15 @@ async function prusalink({ address, apiKey }) {
   const meta = job.file?.meta ?? {};
   const first = v => Number(Array.isArray(v) ? v[0] : v) || 0;
   const mm = first(meta['filament used [mm]']) || first(meta['filament used [g]']) / gramsFor(1000) * 1000;
+  let filamentMm = mm > 0 ? { 0: mm } : {};
+  const download = job.file?.refs?.download;
+  if (!mm && download?.startsWith('/')) {
+    filamentMm = await fileFilament(address + encodeURI(download), apiKey, `${job.file.m_timestamp}-${job.file.size}`).catch(() => ({}));
+  }
   return {
     state: label(printing, paused), printing, paused, file: job.file?.display_name ?? job.file?.name ?? null,
     progress: state === 'FINISHED' ? 1 : job.progress == null ? null : clamp(job.progress / 100),
-    filamentMm: mm > 0 ? { 0: mm } : {}, secondsLeft: job.time_remaining ?? null,
+    filamentMm, secondsLeft: job.time_remaining ?? null,
   };
 }
 
