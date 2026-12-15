@@ -11,7 +11,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '1.4.3';
+export const VERSION = '1.4.4';
+
+/** Cambiar de bobina antes de este avance de la impresión se toma como haberse equivocado. */
+const SWAP_IS_A_MISTAKE = 0.1;
 const DEFAULT_SERVER = 'https://bobitap.capotisapps.com';
 const EVERY_MS = 5000;
 export const KINDS = { octoprint: 'OctoPrint', moonraker: 'Klipper', prusalink: 'Prusa' };
@@ -334,6 +337,21 @@ export function createAgent(config, save, log = console.log) {
       delete job.spoolByTool[tool];
       delete job.sent[id];
     }
+    // Se quitó la bobina de la impresora en plena impresión: ya no es la de este cabezal.
+    if (!job.finished) {
+      for (const [tool, id] of Object.entries(job.spoolByTool)) {
+        if (spools.find(s => s.id === id)?.loaded !== false) continue;
+        delete job.spoolByTool[tool];
+        if (!(job.sent[id] > 0)) continue;
+        if (job.progress < SWAP_IS_A_MISTAKE) {
+          // Al principio es una equivocación: no gastó nada de esa bobina, se le devuelve.
+          (job.refund ??= []).push(id);
+        } else {
+          // Más tarde es un cambio de bobina: lo gastado se queda en la anterior.
+          ((job.released ??= {})[tool] ??= []).push(id);
+        }
+      }
+    }
     const free = tools(job).filter(t => !job.spoolByTool[t]);
     const used = Object.values(job.spoolByTool);
     const loaded = spools.filter(s => s.loaded && !used.includes(s.id)).sort((a, b) => a.loadedAt - b.loadedAt);
@@ -343,18 +361,28 @@ export function createAgent(config, save, log = console.log) {
 
   const material = (job, tool, spools) => spools.find(s => s.id === job.spoolByTool[tool])?.material ?? 'PLA';
   const usedGrams = (job, tool, spools) => gramsFor(job.filamentMm[tool] * job.progress, material(job, tool, spools));
+  /** Lo gastado en este cabezal por las bobinas que ya no están, que no se le cobra a la de ahora. */
+  const before = (job, tool) => (job.released?.[tool] ?? [])
+    .filter(id => id !== job.spoolByTool[tool])
+    .reduce((sum, id) => sum + (job.sent[id] ?? 0), 0);
+  const spent = (job, tool, spools) => Math.max(0, usedGrams(job, tool, spools) - before(job, tool));
 
   async function deduct(job, spools) {
     const usage = [];
     for (const tool of tools(job)) {
       const spoolId = job.spoolByTool[tool];
       if (!spoolId || !spools.some(s => s.id === spoolId)) continue;
-      const grams = Math.round(usedGrams(job, tool, spools));
+      const grams = Math.round(spent(job, tool, spools));
       if (grams !== (job.sent[spoolId] ?? 0)) usage.push({ spoolId, grams });
     }
+    // Las bobinas que se quitaron por equivocación recuperan lo que se les había restado.
+    const refund = (job.refund ?? []).filter(id => spools.some(s => s.id === id) && !usage.some(u => u.spoolId === id));
+    for (const spoolId of refund) usage.push({ spoolId, grams: 0 });
     if (!usage.length) return;
     await bobitap('POST', '/v1/prints/usage', { jobId: job.id, usage });
     for (const u of usage) job.sent[u.spoolId] = u.grams;
+    for (const id of refund) delete job.sent[id];
+    delete job.refund;
   }
 
   async function announce(job, spools) {
@@ -377,7 +405,7 @@ export function createAgent(config, save, log = console.log) {
       progress: job?.progress ?? null, secondsLeft: now.printing ? now.secondsLeft : null,
       tools: job ? tools(job).map(t => ({
         tool: Number(t), spoolId: job.spoolByTool[t] ?? '',
-        grams: Math.round(usedGrams(job, t, spools)),
+        grams: Math.round(spent(job, t, spools)),
         totalGrams: Math.round(gramsFor(job.filamentMm[t], material(job, t, spools))),
       })) : [],
     };
